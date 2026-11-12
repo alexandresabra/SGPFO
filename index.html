@@ -741,6 +741,7 @@
       <div class="nav-group-label">Financeiro / RH</div>
       <div class="nav-item" data-section="rateiomdo"><span class="ico">💰</span><span class="label">Rateio de Mão de Obra</span></div>
       <div class="nav-item" data-section="cronfin" id="navCronFin"><span class="ico">📈</span><span class="label">Cronograma Financeiro</span></div>
+      <div class="nav-item" data-section="recebiveis" id="navRecebiveis"><span class="ico">💵</span><span class="label">Recebíveis × Custos</span></div>
 
       <div class="nav-group-label" id="navGrpPlanej" style="display:none;">Planejamento (Gerência)</div>
       <div class="nav-item" id="navPlanejInt" data-section="planejint" style="display:none;"><span class="ico">📈</span><span class="label">Planejamento Integrado de Alumínio</span></div>
@@ -2114,6 +2115,11 @@
             </div>
           </div>
         </div>
+      </section>
+
+      <section class="section" id="sec-recebiveis">
+        <div id="rcSemAcesso" class="empty-state" style="display:none;"><div class="big">🔒</div>Acesso restrito aos perfis com acesso financeiro.</div>
+        <div id="rcConteudo"></div>
       </section>
 
       <section class="section" id="sec-cronfin">
@@ -7066,6 +7072,7 @@ const sectionTitles = {
   qualidade: ['Qualidade e Segurança','FVS, EPO e inspeções de segurança, com não conformidades e ações corretivas'],
   instalacao: ['Cronograma de Instalação','Curva S de instalação por obra: planejado × realizado, fases, ritmo e término projetado'],
   pcp: ['PCP de Fabricação','Plano mensal de fabricação por obra e fase, capacidade da fábrica e realizado (peças liberadas por QR Code)'],
+  recebiveis: ['Recebíveis × Custos','Recebíveis das obras do planejamento menos folha e operação: saldo mensal e acumulado'],
   cronfin: ['Cronograma Financeiro','Fluxo mensal de todos os custos (mão de obra, materiais, custo operacional...), realizado × previsto e curva S'],
   solicitacoes: ['Solicitações de Compra','Esteira: Solicitante → ADM → Coordenador → Gerente → Suprimentos Calper'],
   materiaisgeral: ['Compras — Pedidos','Todos os pedidos de compra de material, agrupados por obra'],
@@ -7130,6 +7137,7 @@ function showSection(id){
     if(id==='materiaisgeral') renderMateriaisGeral();
     if(id==='solicitacoes') renderSolicitacoes();
     if(id==='cronfin') renderCronogramaFinanceiro();
+    if(id==='recebiveis') renderRecebiveis();
     if(id==='pcp') renderPCP();
     if(id==='instalacao') renderInstalacao();
     if(id==='qualidade') renderQualidade();
@@ -9808,6 +9816,130 @@ function plcSeqGet(){
 }
 
 /* ======================================================================
+   MOTOR DO PLANEJAMENTO INTEGRADO (lógica do artefato "Planejamento Integrado de Obras")
+   Simulação para frente, dia a dia:
+   1) Compras por lote (fases ligadas por "Comprar junto com" = 1 lote). 1º lote: 1ª compra da obra (ou data base);
+      os seguintes: depois da última parcela do lote anterior (no mês seguinte). A data de compra informada na fase manda.
+   2) Pagamento: sinal na compra + parcelas depois da chegada do material (cada parcela em mês diferente).
+   3) Fábrica compartilhada: capacidade t/mês das premissas, atende primeiro a obra de maior prioridade
+      (prioridade informada; depois, deadline mais próximo). A obra só produz com material na fábrica.
+   4) Instalação: equipes da obra x produtividade da equipe, só do que já foi fabricado.
+   O resultado (fim da instalação x deadline) mostra a folga ou o atraso: não existe mais encaixe "de trás para frente".
+   ====================================================================== */
+function plcSimCalcular(C, cfg, opts){
+  const P = pliLoad(), dbISO = P ? P.dataBase : todayISO();
+  const DAY = 86400000, dn = s => Math.round(Date.parse(s+'T00:00:00Z')/DAY), ds = n => new Date(n*DAY).toISOString().slice(0,10);
+  const mkOf = s => +s.slice(0,4)*12 + (+s.slice(5,7)-1), ymOf = s => s.slice(0,7);
+  const primeiroProxMes = s => { const y = +s.slice(0,4), m = +s.slice(5,7); return ds(Math.round(Date.UTC(y, m, 1)/DAY)); };
+  const capMes = ym => P ? (ym < P.cap.de ? P.cap.atual : ((opts && opts.capNova!=null) ? opts.capNova : P.cap.nova)) : 30;
+  const dmes = ym => new Date(Date.UTC(+ym.slice(0,4), +ym.slice(5,7), 0)).getUTCDate();
+  const capDia = d => { const ym = ymOf(d); return capMes(ym) / dmes(ym); };   /* t por dia */
+  const PG = Object.assign({ modo:'faturado', entregaDias:15, prazos:[28,56,84] }, (P && P.pagtoPadrao) || {});
+  const sinalPct = PG.modo === 'antecipado' ? 1 : (PG.sinal != null ? PG.sinal : 0.3);
+  const sepMeses = !(P && P.sepMesParcelas === 0);
+  const gapMes = !(P && P.gapMes === 0);
+  const alertas = [], byObra = {}, fases = [], equipes = [];
+  const O = [];     /* obras vivas na simulação */
+  C.obras.forEach((ob,oi)=>{
+    const p = ob.prem, eq = Math.max(1, parseInt(ob.equipes,10) || 1);
+    let fs = plcJuntas(ob).fases.filter(f=>f.kg>0);
+    if(fs.length && fs.every(f=>f.iniLB)) fs = fs.slice().sort((a,b)=>a.iniLB<b.iniLB?-1:(a.iniLB>b.iniLB?1:0));
+    const exec = f => !!(f.fimLB && f.fimLB <= dbISO);
+    fs.filter(exec).forEach(f=>{
+      const m = (byObra[ob.id] = byObra[ob.id] || {});
+      m[f.cod] = { iniFab:pliAddDias(f.iniLB||f.fimLB,-15), fimFab:f.iniLB||f.fimLB, iniInst:f.iniLB||f.fimLB, fimInst:f.fimLB, cap:true, chegada:pliAddDias(f.iniLB||f.fimLB,-30), entrega:p.entregaDias, pedido:pliAddDias(f.iniLB||f.fimLB,-45), atraso:0, fabMes:null, prodInst:p.prodInst, pagos:null, exec:true };
+    });
+    const pend = fs.filter(f=>!exec(f));
+    if(!pend.length) return;
+    /* lotes: fases ligadas por "Comprar junto com" compram juntas; a ordem é a da primeira fase de cada lote */
+    const par = {}; pend.forEach(f=>par[String(f.cod)] = String(f.cod));
+    const raiz = c => { while(par[c] !== c) c = par[c]; return c; };
+    pend.forEach(f=>{ const j = String(f.junto||'').trim(); if(j && par[j] !== undefined && j !== String(f.cod)) par[raiz(String(f.cod))] = raiz(j); });
+    const lotesMap = new Map();
+    pend.forEach(f=>{ const lt = String(f.lote||'').trim().toUpperCase(); const k = lt ? 'L:'+lt : raiz(String(f.cod)); if(!lotesMap.has(k)) lotesMap.set(k, []); lotesMap.get(k).push(f); });
+    const lotes = [...lotesMap.values()].map((fl,i)=>({ n:i+1, fases:fl, kg:fl.reduce((s,f)=>s+f.kg,0), lead:Math.max(...fl.map(f=>(f.entregaDias>0 ? f.entregaDias : (p.entregaDias||0)))), dataFix:fl.map(f=>f.dataCompra).filter(Boolean).sort()[0] || '' }));
+    /* 1ª compra da obra */
+    let pc1 = ''; try{ pc1 = plcPrimeiraCompra(ob, true) || ob.inicio1 || ''; }catch(e){ pc1 = ob.inicio1 || ''; }
+    if(ob.inicioAuto || !pc1 || pc1 < dbISO) pc1 = dbISO;
+    let c = pc1;
+    lotes.forEach(L=>{
+      if(L.dataFix) c = L.dataFix < dbISO ? dbISO : L.dataFix;
+      L.compra = c; L.chegada = pliAddDias(c, L.lead);
+      /* pagamento: sinal na compra + parcelas após a chegada (uma por mês) */
+      const val = 1; const pays = []; const prazos = (PG.prazos && PG.prazos.length) ? PG.prazos : [28,56,84];
+      if(sinalPct > 0) pays.push({ venc:c, frac:sinalPct, rot:'sinal' });
+      if(sinalPct < 1){ let prev = null; const n = prazos.length;
+        prazos.forEach((d,k)=>{ let x = pliAddDias(L.chegada, d); if(sepMeses && prev && mkOf(x) <= mkOf(prev)) x = primeiroProxMes(prev); prev = x; pays.push({ venc:x, frac:(1-sinalPct)/n, rot:(k+1)+'/'+n }); }); }
+      L.pays = pays; L.ultimo = pays[pays.length-1].venc;
+      c = gapMes ? primeiroProxMes(L.ultimo) : L.ultimo;
+    });
+    const D = plcAlvoP(p) || '';
+    O.push({ oi, ob, p, eq, pend, lotes, D, limite:D || '9999-12-31', prodStart:ob.prodStart||'', prio:(ob.prio===''||ob.prio==null)?99:Number(ob.prio), prioAte:ob.prioAte||'',
+      total:pend.reduce((s,f)=>s+f.kg,0)/1000, avail:0, fab:0, inst:0, end:null, fd:{}, id:{},
+      teamD:Math.max(0.0001, p.efetivo*p.prodInst*eq)*12/365 });
+  });
+  if(!O.length) return { cfg, modo:'sim', byObra, alertas, equipes, fases };
+  /* simulação diária */
+  const arr = {}; O.forEach(o=>o.lotes.forEach(L=>{ const k = L.chegada; (arr[k] = arr[k] || []).push([o, L.kg/1000]); }));
+  let d = dn(Object.keys(arr).sort()[0]); const stop = d + 365*14;
+  const prDe = (o, s) => (o.prioAte && s > o.prioAte) ? 99 : o.prio;
+  while(O.some(o=>o.end==null) && d < stop){
+    const s = ds(d);
+    (arr[s]||[]).forEach(([o,t])=>{ o.avail += t; });
+    let cap = capDia(s);
+    const ordem = O.filter(o=>o.end==null).sort((a,b)=> (prDe(a,s)-prDe(b,s)) || (a.limite<b.limite?-1:(a.limite>b.limite?1:a.oi-b.oi)));
+    for(const o of ordem){
+      const f = (o.prodStart && s < o.prodStart) ? 0 : Math.min(cap, o.avail);
+      o.avail -= f; o.fab += f; cap -= f; if(f > 1e-12) o.fd[d] = f;
+      const i = Math.min(o.teamD, o.fab - o.inst); if(i > 1e-12){ o.inst += i; o.id[d] = i; }
+      if(o.inst >= o.total - 1e-6) o.end = s;
+    }
+    d++;
+  }
+  /* distribui fabricação e instalação nas fases (FIFO, na ordem das compras) */
+  const fm = pliFmtData;
+  O.forEach(o=>{
+    const m = (byObra[o.ob.id] = byObra[o.ob.id] || {});
+    const dias = (map) => Object.keys(map).map(Number).sort((a,b)=>a-b);
+    const aloca = (map) => { /* retorna por fase: { ini, fim, mes } */
+      const out = o.pend.map(()=>({ ini:null, fim:null, mes:{} })); let k = 0, resto = o.pend[0].kg/1000;
+      dias(map).forEach(dd=>{ let q = map[dd]; const sd = ds(dd), ym = ymOf(sd);
+        while(q > 1e-9 && k < o.pend.length){
+          const t = Math.min(q, resto); if(out[k].ini == null) out[k].ini = sd; out[k].fim = ds(dd+1); out[k].mes[ym] = (out[k].mes[ym]||0) + t;
+          q -= t; resto -= t; if(resto <= 1e-9){ k++; resto = k < o.pend.length ? o.pend[k].kg/1000 : 0; }
+        } });
+      return out; };
+    const fa = aloca(o.fd), ia = aloca(o.id);
+    const lotePorFase = {}; o.lotes.forEach(L=>L.fases.forEach(f=>lotePorFase[f.cod] = L));
+    o.pend.forEach((f,i)=>{
+      const L = lotePorFase[f.cod], fz = fa[i], iz = ia[i], semFim = !iz.ini;
+      const dflt = L.chegada;
+      m[f.cod] = { iniFab:fz.ini||dflt, fimFab:fz.fim||dflt, iniInst:iz.ini||dflt, fimInst:iz.fim||dflt, cap:true, chegada:L.chegada, entrega:L.lead, pedido:L.compra, atraso:0, fabMes:fz.mes, prodInst:o.p.prodInst,
+        pagos:L.pays.map(x=>({ venc:x.venc, frac:x.frac, rot:x.rot })), lote:L.n, semFim };
+    });
+    const ult = o.pend.map(f=>m[f.cod].fimInst).sort().slice(-1)[0];
+    o.fimObra = o.end ? ult : null;
+  });
+  /* equipes: cada obra tem as suas (eq) */
+  O.forEach(o=>{ const ini = o.pend.map(f=>byObra[o.ob.id][f.cod].iniInst).sort()[0], fim = o.fimObra;
+    for(let e=0;e<o.eq;e++) equipes.push({ n:equipes.length+1, obras:[{ nome:o.ob.nome, ini, fim, desl:0 }], livre:fim }); });
+  /* alertas */
+  O.forEach(o=>{
+    if(!o.end){ alertas.push({ nivel:'crit', t:`<b>${esc(o.ob.nome)}</b>: instalação não termina no horizonte simulado`, d:'confira o peso das fases, as datas de compra e a capacidade da fábrica.' }); return; }
+    if(o.D){ const dif = pliDiffDias(o.D, o.fimObra);
+      if(dif < 0) alertas.push({ nivel:'crit', t:`<b>${esc(o.ob.nome)}</b> não cabe: instalação termina em ${fm(o.fimObra)}, ${-dif} dias depois do prazo (${fm(o.D)})`, d:`antecipe a 1ª compra, aumente as equipes de instalação (hoje ${o.eq}), dê prioridade na fábrica ou revise o prazo.` });
+      else if(dif < 30) alertas.push({ nivel:'atenc', t:`<b>${esc(o.ob.nome)}</b>: folga de apenas ${dif} dias`, d:`instalação termina em ${fm(o.fimObra)}; prazo ${fm(o.D)}.` }); }
+    else alertas.push({ nivel:'atenc', t:`<b>${esc(o.ob.nome)}</b> sem deadline`, d:'defina o deadline da obra para ela entrar na ordem de prioridade e para medir a folga.' });
+    o.lotes.filter(L=>L.fases.length>1).forEach(L=>alertas.push({ nivel:'info', t:`<b>${esc(o.ob.nome)}</b>: compra agrupada das fases ${L.fases.map(f=>esc(f.cod)).join(' + ')}`, d:`pedido em ${fm(L.compra)}, material em ${fm(L.chegada)} (${L.lead} dias).` }));
+  });
+  const totT = O.reduce((s,o)=>s+o.total,0), ultFab = O.map(o=>Math.max(...Object.keys(o.fd).map(Number))).filter(Number.isFinite);
+  if(ultFab.length) alertas.push({ nivel:'info', t:`Fábrica: <b>${pliFmtT(totT,0)} t</b> até ${fm(ds(Math.max(...ultFab)))}`, d:`capacidade ${pliFmtT(capMes(dbISO.slice(0,7)),0)} → ${pliFmtT(capMes('2999-01'),0)} t/mês, compartilhada entre as obras por prioridade.` });
+  O.forEach(o=>o.pend.forEach(f=>{ const x = byObra[o.ob.id][f.cod]; fases.push({ obra:o.ob.nome, cod:f.cod, desc:f.desc, kg:f.kg, pronto:x.chegada, iniFab:x.iniFab, fimFab:x.fimFab, iniInst:x.iniInst, fimInst:x.fimInst, com:[], prazo:plcPrazoFase(o.ob, f), mes:x.fabMes }); }));
+  fases.forEach(x=>{ x.com = Array.from(new Set(fases.filter(y=>y!==x && y.obra!==x.obra && y.iniFab < x.fimFab && y.fimFab > x.iniFab).map(y=>y.obra))); });
+  return { cfg, modo:'sim', byObra, alertas, equipes, fases };
+}
+
+/* ======================================================================
    LÓGICA POR CAPACIDADE (portfólio): a fábrica tem t/mês compartilhadas entre as obras.
    Cada fase tem um prazo de fábrica (início da instalação da fase − defasagem). O sistema encaixa
    a produção de trás para frente (o mais tarde possível, sem estourar a capacidade) e DERIVA a
@@ -9856,12 +9988,15 @@ function plcCapCalcular(C, cfg, opts){
       /* a fábrica só pode começar depois: 1ª compra (ou data base) + entrega do material + início da fabricação (premissas) */
       let pc1 = ''; try{ pc1 = plcPrimeiraCompra(ob, true) || ob.inicio1 || ''; }catch(e){ pc1 = ob.inicio1 || ''; }
       /* data de 1ª compra preenchida = âncora: a 1ª fase a comprar é comprada nessa data e fabricada logo que o material chega */
-      const ancora = !!(pc1 && !ob.inicioAuto) && pend.length > 0 && pend[0].cod === f.cod;
+      let ancora = !!(pc1 && !ob.inicioAuto) && pend.length > 0 && pend[0].cod === f.cod;
       if(ob.inicioAuto || !pc1 || pc1 < dbISO) pc1 = dbISO;
-      let earliest = pliAddDias(pc1, (p.entregaDias||0) + (p.iniFabDias||0));
+      /* data de compra informada na fase: vale para ela (pedido nessa data; fabrica assim que o material chega) */
+      if(f.dataCompra){ pc1 = f.dataCompra < dbISO ? dbISO : f.dataCompra; ancora = true; }
+      const ent = (f.entregaDias > 0) ? f.entregaDias : (p.entregaDias||0); /* prazo de entrega: da fase, ou o padrão das premissas */
+      let earliest = pliAddDias(pc1, ent + (p.iniFabDias||0));
       const cr = ob.compraReal && (ob.compraReal[f.cod] || ob.compraReal[f.cod+'@'+f.grupo]);
       if(cr && cr.entrega){ const e = pliAddDias(cr.entrega, p.iniFabDias); if(e > earliest) earliest = e; }
-      U.push({ oi, ob, f, fi, kg:f.kg, t:f.kg/1000, j, lag:p.iniInstDias, earliest, ancora, capInst, exec:!!ex[f.cod], dur:dur(f), D, rate:capInst, rNec, rMax,
+      U.push({ oi, ob, f, fi, kg:f.kg, t:f.kg/1000, j, lag:p.iniInstDias, earliest, ancora, ent, capInst, exec:!!ex[f.cod], dur:dur(f), D, rate:capInst, rNec, rMax,
                due: j ? pliAddDias(j.fim, -p.iniInstDias) : '9999-12-31', latest: j ? pliAddDias(j.ini, -p.iniInstDias) : null });
     });
   });
@@ -9971,8 +10106,8 @@ function plcCapCalcular(C, cfg, opts){
       const ch = mov.map(u=>u.chegada).sort()[0];
       /* material comprado antes do necessário: quanto fica parado (t) no pior momento */
       const ant = mov.filter(u=>u.chegada > ch).reduce((a,u)=>a+u.t,0);
-      mov.forEach(u=>{ u.chegada = ch; u.grupoCompra = k; });
-      gruposCompra.push({ ob, cods:mov.map(u=>u.f.cod), ch, ant });
+      const ent0 = mov.slice().sort((a,b)=>a.chegada<b.chegada?-1:1)[0].ent; mov.forEach(u=>{ u.chegada = ch; u.grupoCompra = k; u.ent = ent0; });
+      gruposCompra.push({ ob, cods:mov.map(u=>u.f.cod), ch, ant, ent:(mov.slice().sort((a,b)=>a.chegada<b.chegada?-1:1)[0]||{}).ent });
     });
   });
   C.obras.forEach((ob,oi)=>{
@@ -9984,7 +10119,7 @@ function plcCapCalcular(C, cfg, opts){
       else { iniI = pliAddDias(u.iniFab, u.lag); if(prev && prev > iniI) iniI = prev; fimI = pliAddDias(iniI, u.dur); }
       if(!u.exec) prev = fimI;
       u.iniInst = iniI; u.fimInst = fimI; u.atraso = u.j && !u.exec ? Math.max(0, pliDiffDias(iniI, u.j.ini)) : 0;
-      (byObra[ob.id] = byObra[ob.id] || {})[u.f.cod] = { iniFab:u.iniFab, fimFab:u.fimFab, iniInst:iniI, fimInst:fimI, cap:true, chegada:u.chegada, atraso:u.atraso, fabMes:(u.exec?null:u.mes), prodInst:u.rate/Math.max(1,p.efetivo) };
+      (byObra[ob.id] = byObra[ob.id] || {})[u.f.cod] = { iniFab:u.iniFab, fimFab:u.fimFab, iniInst:iniI, fimInst:fimI, cap:true, chegada:u.chegada, entrega:u.ent, atraso:u.atraso, fabMes:(u.exec?null:u.mes), prodInst:u.rate/Math.max(1,p.efetivo) };
     });
   });
   /* equipes de instalação: 1 equipe por obra; terminada uma obra, a equipe é realocada para a próxima (com remobilização) */
@@ -10030,13 +10165,13 @@ function plcCapCalcular(C, cfg, opts){
     const us = U.filter(u=>u.oi===oi).sort((a,b)=>a.iniFab<b.iniFab?-1:1), p = ob.prem;
     const col = [];
     for(let k=1;k<us.length;k++){
-      const a = us[k-1], b = us[k], pa = pliAddDias(a.chegada,-p.entregaDias), pb = pliAddDias(b.chegada,-p.entregaDias);
+      const a = us[k-1], b = us[k], pa = pliAddDias(a.chegada,-a.ent), pb = pliAddDias(b.chegada,-b.ent);
       if(a.grupoCompra && a.grupoCompra === b.grupoCompra) continue;
       if(Math.abs(pliDiffDias(pb,pa)) <= 30) col.push(a.f.cod+'→'+b.f.cod+' ('+fm(pa)+' e '+fm(pb)+')');
     }
     if(col.length) alertas.push({ nivel:'atenc', t:`<b>${esc(ob.nome)}</b>: ${col.length} compra(s) de fases coladas uma na outra`, d:`${col.slice(0,5).map(esc).join(' · ')}${col.length>5?' …':''}. A capacidade exige comprar em sequência — decisão: aceitar o desembolso concentrado ou mover o prazo.` });
   });
-  gruposCompra.forEach(g=>alertas.push({ nivel:'info', t:`<b>${esc(g.ob.nome)}</b>: compra agrupada das fases ${g.cods.map(esc).join(' + ')}`, d:`pedido em ${fm(pliAddDias(g.ch,-g.ob.prem.entregaDias))}, material chegando junto em ${fm(g.ch)}. ${g.ant>0.05?`≈ ${pliFmtT(g.ant,1)} t de material comprado antes do necessário (estoque de matéria-prima)${g.ant>((P&&P.estoqueMax!=null)?P.estoqueMax:90)?' — acima do estoque máximo de '+((P&&P.estoqueMax!=null)?P.estoqueMax:90)+' t':''}.`:'sem material antecipado.'}` }));
+  gruposCompra.forEach(g=>alertas.push({ nivel:'info', t:`<b>${esc(g.ob.nome)}</b>: compra agrupada das fases ${g.cods.map(esc).join(' + ')}`, d:`pedido em ${fm(pliAddDias(g.ch,-(g.ent||g.ob.prem.entregaDias)))}, material chegando junto em ${fm(g.ch)}. ${g.ant>0.05?`≈ ${pliFmtT(g.ant,1)} t de material comprado antes do necessário (estoque de matéria-prima)${g.ant>((P&&P.estoqueMax!=null)?P.estoqueMax:90)?' — acima do estoque máximo de '+((P&&P.estoqueMax!=null)?P.estoqueMax:90)+' t':''}.`:'sem material antecipado.'}` }));
   const tot = U.reduce((s,u)=>s+u.t,0), ult = U.map(u=>u.due).filter(d=>d<'9999').sort().slice(-1)[0];
   if(ult){ const meses = Math.max(1, pliDiffDias(ult, dbISO)/30.4); alertas.push({ nivel:'info', t:`Fábrica: demanda de <b>${pliFmtT(tot,0)} t</b> até ${fm(ult)}`, d:`equivale a ${pliFmtT(tot/meses,1)} t/mês em média (capacidade ${pliFmtT(capMes(dbISO.slice(0,7)),0)} → ${pliFmtT(capMes('2999-01'),0)} t/mês).` }); }
   if(eq.length){ const ef = OBS[0] ? OBS[0].ob.prem.efetivo : 30; alertas.push({ nivel:'info', t:`Instalação: <b>${eq.length} equipe(s)</b> de ${ef} pessoas (${eq.length*ef} pessoas no total)`, d:eq.map(e=>'Equipe '+e.n+': '+e.obras.map(x=>x.nome).join(' → ')).join(' · ')+(Number.isFinite(NEq)?` · limite de ${NEq} equipe(s)`:' · sem limite de equipes (o sistema dimensiona)')+'. Cada equipe é realocada para a obra seguinte ao terminar (remobilização '+remob+' dias).' }); }
@@ -10048,7 +10183,7 @@ function plcCapCalcular(C, cfg, opts){
    com no máximo (maxObras-1) outras obras. Uma fase só começa com o material (minMat %) na fábrica. */
 function plcSeqCalcular(Cparam, opts){
   const C = Cparam || plcLoad(), cfg = Object.assign({}, PLC_CFG_PADRAO, C.cfgFab||{});
-  if(C.obras.length) /* o Planejamento Integrado manda: financeiro, instalação e PCP derivam dele */{ try{ return plcCapCalcular(C, cfg, opts); }catch(e){ console.error('Lógica por capacidade', e); } }
+  if(C.obras.length) /* o Planejamento Integrado manda: financeiro, instalação e PCP derivam dele */{ try{ return plcSimCalcular(C, cfg, opts); }catch(e){ console.error('Planejamento integrado', e); } }
   if(!cfg.concentrar || !C.obras.length) return null;
   const P = pliLoad();
   const dbISO = P ? P.dataBase : todayISO();
@@ -10307,8 +10442,8 @@ function plcEdPreparar(idx){
   } else {
     const ob = c.obras[idx]; if(!ob) return;
     PLI_UI.editor = { idx, manual:!!ob.manual, nome:ob.nome, preco:ob.prem.preco, efetivo:ob.prem.efetivo,
-      inicio:ob.inicioAuto ? '' : (ob.fluxo.map(x=>x.venc).filter(Boolean).sort()[0]||''), marcos:Object.assign({ inv:'', hab:'', obra:'' }, ob.marcos||{}),
-      fases:ob.fases.map(f=>({ cod:f.cod, desc:f.desc, kg:f.kg, kgCad:f.kgCad, fatorInst:Math.round(plcFatorInst(ob,f)*100), junto:f.junto||'', nec:Object.assign({}, f.nec || { obra:true }), orig:f.cod })),
+      inicio:ob.inicioAuto ? '' : (ob.fluxo.map(x=>x.venc).filter(Boolean).sort()[0]||''), equipes:ob.equipes||1, prodStart:ob.prodStart||'', prio:(ob.prio==null?'':ob.prio), prioAte:ob.prioAte||'', marcos:Object.assign({ inv:'', hab:'', obra:'' }, ob.marcos||{}),
+      fases:ob.fases.map(f=>({ cod:f.cod, desc:f.desc, kg:f.kg, kgCad:f.kgCad, fatorInst:Math.round(plcFatorInst(ob,f)*100), junto:f.junto||'', lote:f.lote||'', dataCompra:f.dataCompra||'', entregaDias:f.entregaDias||'', nec:Object.assign({}, f.nec || { obra:true }), orig:f.cod })),
       pers:(ob.fluxoPers||[]).map(x=>Object.assign({}, x)) };
   }
 }
@@ -10366,10 +10501,10 @@ function plcEdSalvar(){
     const p = Object.assign({ entregaDias:(PGX?PGX.entregaDias:15), iniFabDias:20, capFab:((PX.cap&&PX.cap.nova)||30), iniInstDias:20, diasMes:30.4, prodInst:(PX.prodB||0.433), custoPessoa:(PX.custoPessoa||9333.33), preco:e.preco||43.5,
       folhaFab:(PX.custoFabDet?pliFabTotal(PX):740000), prodRef:(PX.custoFabDet&&PX.cap?PX.cap.nova:30), efetivo:e.efetivo||(PX.pessoasFolha||30), alvo: marcos.obra ? pliAddMeses(marcos.obra, -folga) : '', compPct:0.3, comp1:28, comp2:56 }, e.refPrem||{},
       { preco:e.preco||43.5, efetivo:e.efetivo||30, alvo: marcos.obra ? pliAddMeses(marcos.obra, -folga) : '' });
-    const fases = e.fases.map(f=>({ cod:String(f.cod).trim(), desc:f.desc||'', kg:f.kg, grupo:'A', iniLB:null, fimLB:null, ref:'', junto:f.junto||'', nec:nec(f) }));
+    const fases = e.fases.map(f=>({ cod:String(f.cod).trim(), desc:f.desc||'', kg:f.kg, grupo:'A', iniLB:null, fimLB:null, ref:'', junto:f.junto||'', lote:String(f.lote||'').trim().toUpperCase(), dataCompra:f.dataCompra||'', entregaDias:parseInt(f.entregaDias,10)||0, nec:nec(f) }));
     const total = fases.reduce((t,f)=>t+f.kg*p.preco,0);
     c.obras.push({ id:uid(), nome, arquivo:'Criada manualmente', importadoEm:new Date().toISOString(), prem:p, fases,
-      fluxo:[{ grupo:'A', parcela:'1/1', venc:e.inicio||(PX&&PX.dataBase)||todayISO(), valor:total }], inicioAuto:!e.inicio, lotesPlan:[], modoPlanilha:false, manual:true, reparcelar:true, marcos:temMarco?marcos:undefined, pagto:PGX?{ modo:PGX.modo, prazos:(PGX.prazos||[28,56,84]).slice() }:undefined });
+      fluxo:[{ grupo:'A', parcela:'1/1', venc:e.inicio||(PX&&PX.dataBase)||todayISO(), valor:total }], inicioAuto:!e.inicio, equipes:Math.max(1, parseInt(e.equipes,10)||1), prodStart:e.prodStart||'', prio:(e.prio===''||e.prio==null)?'':Number(e.prio), prioAte:e.prioAte||'', lotesPlan:[], modoPlanilha:false, manual:true, reparcelar:true, marcos:temMarco?marcos:undefined, pagto:PGX?{ modo:PGX.modo, prazos:(PGX.prazos||[28,56,84]).slice() }:undefined });
     if(!PGX) delete c.obras[c.obras.length-1].pagto;
     if(!temMarco) delete c.obras[c.obras.length-1].marcos;
     PLI_UI.cronObra = c.obras.length-1;
@@ -10377,7 +10512,7 @@ function plcEdSalvar(){
     const ob = c.obras[e.idx]; if(!ob) return;
     const antigas = ob.fases;
     ob.fases = e.fases.map(f=>{ const o = (f.novo ? null : antigas.find(x=>x.cod===(f.orig||f.cod))) || { grupo:'A', iniLB:null, fimLB:null, ref:'' };
-      const novo = Object.assign({}, o, { cod:String(f.cod).trim(), desc:f.desc, kg:f.kg, junto:f.junto||'', nec:nec(f), fatorInst:Math.max(0,(parseFloat(f.fatorInst)||0))/100 });
+      const novo = Object.assign({}, o, { cod:String(f.cod).trim(), desc:f.desc, kg:f.kg, junto:f.junto||'', lote:String(f.lote||'').trim().toUpperCase(), dataCompra:f.dataCompra||'', entregaDias:parseInt(f.entregaDias,10)||0, nec:nec(f), fatorInst:Math.max(0,(parseFloat(f.fatorInst)||0))/100 });
       if(!ob.manual && !f.novo){ const cad = (o.kgCad!=null) ? o.kgCad : o.kg; if(Math.abs((f.kg||0)-cad) > 0.0001) novo.kgCad = cad; else delete novo.kgCad; }
       return novo; });
     if(temMarco) ob.marcos = marcos; else delete ob.marcos;
@@ -10387,6 +10522,7 @@ function plcEdSalvar(){
         if(bad){ toast('Fluxo personalizado: '+bad[0]); return; }
         ob.fluxoPers = pers.map((x,i)=>({ grupo:x.grupo||('P'+String(i+1).padStart(2,'0')), expr:String(x.expr).trim(), venc:x.venc||'', off:(x.off===''||x.off==null||isNaN(+x.off))?null:+x.off }));
       } else delete ob.fluxoPers; }
+    ob.equipes = Math.max(1, parseInt(e.equipes,10)||1); ob.prodStart = e.prodStart||''; ob.prio = (e.prio===''||e.prio==null) ? '' : Number(e.prio); ob.prioAte = e.prioAte||'';
     if(ob.manual){
       ob.nome = nome; ob.prem.preco = e.preco||ob.prem.preco; ob.prem.efetivo = e.efetivo||ob.prem.efetivo;
       const total = ob.fases.reduce((t,f)=>t+f.kg*ob.prem.preco,0);
@@ -10430,7 +10566,9 @@ function pliHtmlEditor(){
     <td class="n"><input type="number" min="0" step="100" value="${f.kg}" style="width:90px;" onchange="plcEdFase(${r},'kg',this.value);renderPlanejInt()"></td>
     ${bloqueado?(()=>{ const cad = f.kgCad!=null ? f.kgCad : f.kg, d = (f.kg||0)-cad; return `<td class="n" style="color:#666;">${pliFmtT(cad,0)}${Math.abs(d)>0.5?` <span style="color:${d>0?'#b00020':'#1c7c3e'}">(${d>0?'+':''}${pliFmtT(d,0)})</span>`:''}</td>`; })():''}
     <td class="n"><input type="number" min="0" max="200" step="5" value="${f.fatorInst!=null?f.fatorInst:100}" style="width:64px;" onchange="plcEdFase(${r},'fatorInst',this.value)"></td>
-    <td><select style="width:96px;" onchange="plcEdFase(${r},'junto',this.value)"><option value="">— (separada)</option>${e.fases.filter((g,q)=>q!==r && String(g.cod||'').trim()).map(g=>`<option value="${esc(String(g.cod).trim())}" ${String(f.junto||'')===String(g.cod).trim()?'selected':''}>${esc(String(g.cod).trim())}</option>`).join('')}</select></td>
+    <td class="n"><input type="number" min="0" step="1" value="${f.entregaDias||''}" placeholder="${(()=>{ try{ return (e.idx>=0?plcLoad().obras[e.idx].prem.entregaDias:'')||''; }catch(err){ return ''; } })()}" style="width:70px;" onchange="plcEdFase(${r},'entregaDias',this.value)"></td>
+    <td><input type="date" value="${f.dataCompra||''}" style="width:130px;" onchange="plcEdFase(${r},'dataCompra',this.value)">${(()=>{ if(f.dataCompra) return ''; try{ const ob = e.idx>=0 ? plcLoad().obras[e.idx] : null, S = ob && plcSeqGet(), x = S && S.byObra && S.byObra[ob.id] && S.byObra[ob.id][String(f.cod).trim()]; if(!x||!x.chegada) return ''; return `<div class="step-note" style="font-size:10px;">sugestão ${pliFmtData(pliAddDias(x.chegada,-(x.entrega||ob.prem.entregaDias||0)))}</div>`; }catch(err){ return ''; } })()}</td>
+    <td><input type="text" value="${esc(f.lote||'')}" placeholder="—" style="width:56px;text-align:center;" onchange="plcEdFase(${r},'lote',this.value.toUpperCase())"></td>
     <td><button class="btn small secondary" title="Excluir esta fase" onclick="plcEdDel(${r})">✕</button></td></tr>`).join('');
   return `<div class="pli-card" style="border:2px solid #bd0c1d;"><h3>${e.idx<0?(e.refDe?'Faseamento de '+esc(e.nome)+' — copiado da obra de referência '+esc(e.refDe):'Nova obra (criação manual)'):'Faseamento, marcos e valor do kg — '+esc(e.nome)}</h3>
     <div class="pli-note" style="margin-top:0;">A ordem das fases é a <b>ordem das compras</b> (▲▼ para mudar). O deadline de instalação é o deadline de obra menos <b>${folga} mês(es)</b>.${bloqueado?' <br>Obra importada: você pode editar o <b>peso</b> e a descrição — o sistema passa a usar o peso informado e guarda o peso da planilha (coluna "Cadastrado"). Reimportar a planilha mantém os pesos editados.':''}</div>
@@ -10439,14 +10577,18 @@ function pliHtmlEditor(){
 ${e.idx<0?`      <label>Alumínio (R$/kg) <input type="number" step="0.5" value="${e.preco}" ${bloqueado?'disabled':''} style="width:80px;" onchange="plcEdCampo('preco',this.value)"></label>`:''}
 ${e.idx<0?`      <label>Efetivo de instalação (pessoas) <input type="number" value="${e.efetivo}" ${bloqueado?'disabled':''} style="width:70px;" onchange="plcEdCampo('efetivo',this.value)"></label>`:''}
       <label>1ª compra (data) <input type="date" value="${e.inicio||''}" ${bloqueado?'disabled':''} onchange="plcEdCampo('inicio',this.value)"></label>
-      ${!e.inicio ? `<span class="step-note" style="align-self:center">Em branco: o sistema sugere a data.${(()=>{ try{ const ob = plcLoad().obras[e.idx]; const sg = ob && plcSugestao1aCompra(ob); return sg ? ' Sugestão: <b>'+pliFmtData(sg)+'</b>' : ''; }catch(x){ return ''; } })()}</span>` : ''}
+      <label>Equipes de instalação <input type="number" min="1" step="1" value="${e.equipes||1}" style="width:60px;" onchange="plcEdCampo('equipes',this.value)"></label>
+      <label>Produção a partir de <input type="date" value="${e.prodStart||''}" onchange="plcEdCampo('prodStart',this.value)"></label>
+      <label>Prioridade na fábrica <input type="number" min="1" step="1" placeholder="pelo prazo" value="${e.prio===''||e.prio==null?'':e.prio}" style="width:70px;" onchange="plcEdCampo('prio',this.value)"></label>
+      <label>Prioridade vale até <input type="date" value="${e.prioAte||''}" onchange="plcEdCampo('prioAte',this.value)"></label>
+      ${!e.inicio ? `<span class="step-note" style="align-self:center">Em branco: usa a data base do planejamento.${(()=>{ try{ const ob = plcLoad().obras[e.idx]; const sg = ob && plcSugestao1aCompra(ob); return sg ? ' Sugestão: <b>'+pliFmtData(sg)+'</b>' : ''; }catch(x){ return ''; } })()}</span>` : ''}
       ${(()=>{ try{ const ob = plcLoad().obras[e.idx]; if(!ob || !ob.ajuste) return ''; const ef = plcPrimeiraCompra(ob); return ef ? `<span class="step-note" style="align-self:center">Com o ajuste de compras aplicado, a 1ª compra efetiva é <b>${pliFmtData(ef)}</b>.</span>` : ''; }catch(x){ return ''; } })()}
     </div>
     <div class="pli-filtros">
       ${e.idx<0?`      <label>Deadline de obra <input type="date" value="${e.marcos.obra||''}" onchange="plcEdMarco('obra',this.value)"></label>
       <span class="pli-note" style="margin:0;">Deadline de instalação: ${lim(e.marcos.obra)}</span>`:''}
     </div>
-    <div class="pli-scroll"><table class="pli-t"><thead><tr><th>Ordem</th><th>Fase</th><th>Descrição</th><th class="n">Peso (kg)</th>${bloqueado?'<th class="n">Cadastrado (planilha)</th>':''}<th class="n" title="% do custo de mão de obra de instalação desta fase (100% = normal)">MO inst. (%)</th><th title="Compra esta fase junto com outra: o pedido sai na data da que precisa primeiro e o material chega junto">Comprar junto com</th><th></th></tr></thead><tbody>${linhas}</tbody></table></div>
+    <div class="pli-scroll"><table class="pli-t"><thead><tr><th>Ordem</th><th>Fase</th><th>Descrição</th><th class="n">Peso (kg)</th>${bloqueado?'<th class="n">Cadastrado (planilha)</th>':''}<th class="n" title="% do custo de mão de obra de instalação desta fase (100% = normal)">MO inst. (%)</th><th title="Dias entre o pedido e a chegada do material desta fase. Em branco: usa o padrão das premissas. Muda fabricação, instalação, financeiro e PCP">Prazo de entrega (dias)</th><th title="Em branco: o sistema define. Preenchida: o pedido desta fase sai nesta data e a fabricação começa quando o material chega">Data da compra</th><th title="Fases com a mesma letra/número de lote são compradas juntas (um pedido só, material chega junto). Em branco: a fase é um lote sozinha. A próxima compra da obra só sai depois da última parcela do lote anterior.">Lote (compra)</th><th></th></tr></thead><tbody>${linhas}</tbody></table></div>
     <div class="pli-filtros" style="margin-top:8px;"><button class="btn small secondary" onclick="plcEdAdd()">+ Acrescentar fase</button><button class="btn small secondary" onclick="plcEdZerar()">Zerar tudo (kg)</button><button class="btn small secondary" onclick="plcEdNovo()">Fazer um novo</button>${(()=>{ const ob = plcLoad().obras.map((o,i)=>({o,i})).filter(x=>e.idx<0 || x.i!==e.idx); return ob.length ? `<select id="plcEdRef" style="max-width:190px;"><option value="">Importar faseamento de…</option>${ob.map(x=>`<option value="${x.i}">${esc(x.o.nome)} (${x.o.fases.length} fases)</option>`).join('')}</select><button class="btn small secondary" onclick="plcEdImportarFases(document.getElementById('plcEdRef').value)">Importar fases</button>` : ''; })()}<label class="btn small secondary" style="cursor:pointer;">Importar planilha<input type="file" multiple accept=".xlsx,.xls" style="display:none" onchange="plcEdImportar(event)"></label>${e.idx>=0?'<button class="btn small secondary" style="color:#b00020;" onclick="plcEdExcluirObra()">Excluir esta obra</button>':''}<span style="flex:1"></span><button class="btn small" onclick="plcEdSalvar()">Salvar</button><button class="btn small secondary" onclick="plcEdFechar()">Cancelar</button></div></div>`;
 }
 function pliHtmlMarcos(){
@@ -10650,7 +10792,7 @@ function plcSugestao1aCompra(ob){
   const S = plcSeqGet(), by = S && S.byObra && S.byObra[ob.id]; if(!by) return '';
   const ds = Object.keys(by).map(k=>by[k].chegada).filter(Boolean).sort();
   if(!ds.length) return '';
-  const P = pliLoad(), db = P ? P.dataBase : todayISO(), d = pliAddDias(ds[0], -(ob.prem.entregaDias||0));
+  const P = pliLoad(), db = P ? P.dataBase : todayISO(), d = (()=>{ const by = S.byObra[ob.id]; return Object.keys(by).map(k=>by[k].chegada ? pliAddDias(by[k].chegada, -(by[k].entrega||ob.prem.entregaDias||0)) : '').filter(Boolean).sort()[0]; })();
   return d < db ? db : d;
 }
 function plcPrimeiraCompra(ob, semAjuste){
@@ -11284,10 +11426,11 @@ function plcCalcBase(ob, ovr){
   const construir = ()=>{
   if(CAP){
     fases.filter(f=>f.kg>0).forEach(f=>{ const o = ovr[f.cod], grp = String(f.cod), val = f.kg*p.preco, chegada = o.chegada, pagos = [];
-      if(PG.modo==='faturado'){ const n = PG.prazos.length; let acc = 0; PG.prazos.forEach((d,k)=>{ const v = k===n-1 ? Math.round((val-acc)*100)/100 : Math.round(val/n*100)/100; acc += v; pagos.push({ venc:pliAddDias(chegada,d), valor:v, parcela:(k+1)+'/'+n }); }); }
-      else pagos.push({ venc:pliAddDias(chegada,-p.entregaDias), valor:val, parcela:'à vista' });
+      if(o.pagos && o.pagos.length){ let acc = 0; o.pagos.forEach((g,k)=>{ const v = k===o.pagos.length-1 ? Math.round((val-acc)*100)/100 : Math.round(val*g.frac*100)/100; acc += v; pagos.push({ venc:g.venc, valor:v, parcela:g.rot }); }); }
+      else if(PG.modo==='faturado'){ const n = PG.prazos.length; let acc = 0; PG.prazos.forEach((d,k)=>{ const v = k===n-1 ? Math.round((val-acc)*100)/100 : Math.round(val/n*100)/100; acc += v; pagos.push({ venc:pliAddDias(chegada,d), valor:v, parcela:(k+1)+'/'+n }); }); }
+      else pagos.push({ venc:pliAddDias(chegada,-(o.entrega||p.entregaDias)), valor:val, parcela:'à vista' });
       pagos.forEach(g=>capFlux.push({ grupo:grp, parcela:'Fase '+f.cod+' · '+g.parcela, venc:g.venc, valor:g.valor, pedido:pagos[0].venc }));
-      lotes.push({ n:lotes.length+1, grupo:grp, parcela:'Fase '+f.cod, fase:f.cod, desc:f.desc, venc:pagos[0].venc, valor:val, kg:f.kg, chegada, liberado:pliAddDias(chegada,p.iniFabDias), iniFab:o.iniFab, diasFab:pliDiffDias(o.fimFab,o.iniFab), fimFab:o.fimFab, iniInst:o.iniInst, diasInst:pliDiffDias(o.fimInst,o.iniInst), fimInst:o.fimInst, fabMes:o.fabMes||null }); });
+      lotes.push({ n:lotes.length+1, grupo:grp, parcela:'Fase '+f.cod, fase:f.cod, desc:f.desc, pedido:(o.pedido||pliAddDias(chegada,-(o.entrega||p.entregaDias))), venc:pagos[0].venc, valor:val, kg:f.kg, chegada, liberado:pliAddDias(chegada,p.iniFabDias), iniFab:o.iniFab, diasFab:pliDiffDias(o.fimFab,o.iniFab), fimFab:o.fimFab, iniInst:o.iniInst, diasInst:pliDiffDias(o.fimInst,o.iniInst), fimInst:o.fimInst, fabMes:o.fabMes||null }); });
     return;
   }
   if(FL.pers){
@@ -11384,7 +11527,7 @@ function plcCalcBase(ob, ovr){
     dist(instalado, l.iniInst, l.fimInst, l.kg);
   });
   const minInst = mn(lotes,'iniInst'), maxInst = mx(lotes,'fimInst');
-  const efetivo = meses.map(m=> (minInst && pliAddDias(pliAddMeses(m+'-01',1),-1) >= minInst && m+'-01' <= maxInst) ? p.efetivo : 0);
+  const efetivo = meses.map(m=> (minInst && pliAddDias(pliAddMeses(m+'-01',1),-1) >= minInst && m+'-01' <= maxInst) ? p.efetivo*Math.max(1,parseInt(ob.equipes,10)||1) : 0);
   const instW = z();
   lotes.forEach(l=>{ const f = fases.find(x=>x.cod===l.fase); dist(instW, l.iniInst, l.fimInst, l.kg*plcFatorInst(ob, f)); });
   const modoCusto = plcModoCustoInst(ob);
@@ -11418,7 +11561,7 @@ function pliAtualizarMenu(){
 // Abas enxutas: Ocupação da fábrica, Instalação e efetivo, Custo × Orçado e Compras viraram atalhos para os módulos
 // PCP, Cronograma de Instalação, Cronograma Financeiro e Compras (as funções antigas continuam no código, sem uso).
 const PLI_TABS = [
-  ['premissas','Premissas'], ['resumo','Resumo'], ['compras','Cronograma de compras'], ['gantt','Gantt por obra'], ['cruz','Cruzamento'], ['cronfin','Cronograma por obra']
+  ['premissas','Premissas'], ['resumo','Resumo'], ['gantt','Gantt por obra'], ['cronfin','Cronograma por obra']
 ];
 const PLI_ATALHOS = [['pcp','PCP de Fabricação'], ['instalacao','Cronograma de Instalação'], ['cronfin','Cronograma Financeiro'], ['solicitacoes','Compras']];
 
@@ -11447,6 +11590,7 @@ function renderPlanejInt(){
   }
   if(PLI_UI.tab==='premissas'){ try{ area.innerHTML = pliHtmlPremissasTudo(P); }catch(err){ console.error(err); area.innerHTML = `<div class="pli-card"><h3>Erro ao montar as premissas</h3><div class="pli-note">${esc(err.message||String(err))}</div></div>`; } return; }
   if(PLI_UI.tab==='cronfin'){ area.innerHTML = pliHtmlCronFin(); return; }
+  if(PLI_UI.tab==='cruz' || PLI_UI.tab==='compras') PLI_UI.tab = 'resumo'; /* abas antigas (compras/cruzamento) saíram: tinham cálculo próprio que conflitava com o plano */
   if(PLI_UI.tab==='cruz'){ try { area.innerHTML = pliHtmlCruzamento(); } catch(err){ console.error(err); area.innerHTML = `<div class="pli-card"><h3>Erro no cruzamento</h3><div class="pli-note">${esc(err.message||String(err))}</div></div>`; } return; }
   if(!P){
     area.innerHTML = `<div class="empty-state"><div class="big">▤</div>Importe a planilha <b>Planejamento Integrado de Alumínio</b> (botão acima) para começar.<br>
@@ -11475,8 +11619,9 @@ function pliBlank(old){
   const P = { importadoEm:new Date().toISOString(), arquivo:'criado no sistema', dataBase:db, cenario:'META', prodModo:'A',
     meses:pliMesesEntre(ym0, pliYM(fim)), obras:[], base:{ META:{INST:{},PROD:{},FRENTES:{}}, OFICIAL:{INST:{},PROD:{},FRENTES:{}} }, frentes:[], orcado:[], compras:[], estoqueInicial:0,
     cap:{ atual:17, nova:40, de:'2027-02' }, capDefinida:true, capAtual17:true, efetivoAtualInst:30, efetivoFab:24, folhaInst:288859, pessoasFolha:30, custoPessoa:288859/30, prodB:0.5,
-    custoTFab:650569/40, limiar:1, prazos:{ lista:15, cotacao:30, otim:60, cons:75, fab2:2, fab3:3, fab4:4 }, duo:{}, comprados:{} };
-  if(old){ ['cenario','prodModo','cap','capDefinida','capAtual17','efetivoAtualInst','efetivoFab','folhaInst','pessoasFolha','custoPessoa','prodB','custoTFab','limiar','prazos','equipeInst','custoFabDet','pagtoPadrao','iniFabDias','iniInstDias','instCapMin','instCapMax','equipesMax','remobDias','antecipaMeses','estoqueMax','baseInst','reducaoInst','baseFab','reducaoFab','usaCurvas','ajusteProd'].forEach(k=>{ if(old[k]!==undefined) P[k] = old[k]; }); P.ajusteProd = old.ajusteProd||undefined; }
+    custoTFab:650569/40, limiar:1, prazos:{ lista:15, cotacao:30, otim:60, cons:75, fab2:2, fab3:3, fab4:4 }, duo:{}, comprados:{},
+    pagtoPadrao:{ modo:'faturado', sinal:0.3, entregaDias:30, prazos:[28,56,84] }, gapMes:1, sepMesParcelas:1 };
+  if(old){ ['cenario','prodModo','cap','capDefinida','capAtual17','efetivoAtualInst','efetivoFab','folhaInst','pessoasFolha','custoPessoa','prodB','custoTFab','limiar','prazos','equipeInst','custoFabDet','pagtoPadrao','iniFabDias','iniInstDias','instCapMin','instCapMax','equipesMax','remobDias','gapMes','sepMesParcelas','pagtoPadrao','baseInst','reducaoInst','baseFab','reducaoFab','usaCurvas','ajusteProd'].forEach(k=>{ if(old[k]!==undefined) P[k] = old[k]; }); P.ajusteProd = old.ajusteProd||undefined; }
   return P;
 }
 /* Exclui as planilhas enviadas (planejamento integrado e fluxos/lotes dos cronogramas); mantém só o faseamento e as premissas */
@@ -11528,7 +11673,7 @@ async function pliImportarArquivo(ev){
         PLI_UI.tab = 'cronfin';
         ok.push('Cronograma '+ob.nome);
       } else {
-        if(it.n.includes('CRUZAMENTO')){ ok.push('Cruzamento (não precisa importar: a aba Cruzamento é calculada automaticamente dos cronogramas)'); PLI_UI.tab='cruz'; continue; }
+        if(it.n.includes('CRUZAMENTO')){ ok.push('Cruzamento (não precisa importar: a aba Cruzamento é calculada automaticamente dos cronogramas)'); PLI_UI.tab='resumo'; continue; }
         falhas.push(nm+': planilha não reconhecida (abas: '+it.n.slice(0,4).join(', ')+(it.n.length>4?'…':'')+'). Use o Planejamento Integrado ou o Cronograma por obra.');
       }
     }catch(err){
@@ -11760,6 +11905,7 @@ function pliEditarPagtoPadrao(campo, v){
   const P = pliLoad(); if(!P) return; P.pagtoPadrao = Object.assign({ modo:'antecipado', entregaDias:15, prazos:[28,56,84] }, P.pagtoPadrao||{});
   if(campo==='modo') P.pagtoPadrao.modo = v==='faturado'?'faturado':'antecipado';
   else if(campo==='entregaDias') P.pagtoPadrao.entregaDias = Math.max(0, parseInt(v,10)||0);
+  else if(campo==='sinal') P.pagtoPadrao.sinal = Math.min(100, Math.max(0, parseFloat(String(v).replace(',','.'))||0))/100;
   else if(campo==='prazos'){ const l = String(v).split(/[\/;,\s]+/).map(x=>parseInt(x,10)).filter(x=>isFinite(x)&&x>=0); if(l.length) P.pagtoPadrao.prazos = l; }
   pliSave(P); renderPlanejInt();
 }
@@ -11775,13 +11921,12 @@ function pliHtmlPremissas(P, R){
      <tr><td>Data base</td><td><input type="date" value="${P.dataBase}" onchange="pliEditarData('dataBase',this.value)"></td><td>Atividades antes dela = executado</td></tr>
      <tr><td>Emissão da lista p/ Suprimentos (dias)</td><td>${pliInput('prazos',P.prazos.lista,'lista')}</td><td></td></tr>
      <tr><td>Suprimentos – cotação/pedido (dias)</td><td>${pliInput('prazos',P.prazos.cotacao,'cotacao')}</td><td></td></tr>
-     <tr><td>Entrega fornecedor – otimista (dias)</td><td>${pliInput('prazos',P.prazos.otim,'otim')}</td><td></td></tr>
-     <tr><td>Entrega fornecedor – conservador (dias)</td><td>${pliInput('prazos',P.prazos.cons,'cons')}</td><td></td></tr>
      <tr><td>Forma de pagamento padrão</td><td><select onchange="pliEditarPagtoPadrao('modo',this.value)"><option value="antecipado" ${pg.modo==='antecipado'?'selected':''}>Antecipado</option><option value="faturado" ${pg.modo==='faturado'?'selected':''}>Faturado</option></select></td><td>Vale para todas as obras</td></tr>
      <tr><td>${pg.modo==='faturado'?'Prazo de entrega após fechamento (dias)':'Material chega após o último pagamento (dias)'}</td><td><input type="number" value="${pg.entregaDias}" style="width:100px;" onchange="pliEditarPagtoPadrao('entregaDias',this.value)"></td><td></td></tr>
      ${pg.modo==='faturado'?`<tr><td>Parcelas, dias após receber</td><td><input type="text" value="${pg.prazos.join('/')}" style="width:100px;" onchange="pliEditarPagtoPadrao('prazos',this.value)"></td><td>ex.: 28/56/84, parcelas iguais</td></tr>`:''}
-     <tr><td>Início da fabricação após chegada do material (dias)</td><td>${pliInput('iniFabDias',P.iniFabDias!=null?P.iniFabDias:15)}</td><td>Vale para todas as obras</td></tr>
-     <tr><td>Início da instalação em relação à fabricação (dias)</td><td>${pliInput('iniInstDias',P.iniInstDias!=null?P.iniInstDias:10)}</td><td>Vale para todas as obras</td></tr>
+     ${pg.modo==='faturado'?`<tr><td>Sinal na compra (%)</td><td><input type="number" value="${Math.round((pg.sinal!=null?pg.sinal:0.3)*100)}" style="width:100px;" onchange="pliEditarPagtoPadrao('sinal',this.value)"></td><td>O resto é pago em parcelas após a chegada do material</td></tr>`:''}
+     <tr><td>Próxima compra no mês seguinte à última parcela (1 = sim, 0 = no mesmo dia)</td><td>${pliInput('gapMes',P.gapMes!=null?P.gapMes:1)}</td><td>Cada obra só faz a próxima compra depois de pagar o lote anterior</td></tr>
+     <tr><td>Cada parcela em um mês diferente (1 = sim, 0 = não)</td><td>${pliInput('sepMesParcelas',P.sepMesParcelas!=null?P.sepMesParcelas:1)}</td><td></td></tr>
     </tbody></table></div>
    <div class="pli-card"><h3>Premissas de fabricação</h3>
     <table class="pli-t"><tbody>
@@ -11809,12 +11954,7 @@ function pliHtmlPremissas(P, R){
     </tbody><tfoot><tr><td><b>Total da instalação</b></td><td class="n"><b>${T.pessoas}</b></td><td></td><td></td><td class="n"><b>${pliFmtR(T.tot)}</b></td><td></td><td></td></tr></tfoot></table>
     <div class="pli-filtros"><button class="btn small secondary" onclick="pliEquipeAdd()">+ Cargo</button><button class="btn small secondary" onclick="pliEquipeRestaurar()">Equipe padrão</button><span class="pli-note" style="margin:0;align-self:center;">Efetivo (sem PJ): ${T.clt} · custo por pessoa: ${pliFmtR(P.custoPessoa)}/mês</span></div>
     <table class="pli-t" style="margin-top:10px;"><tbody>
-     <tr><td>Capacidade de instalação da equipe padrão — mínima (t/mês)</td><td>${pliInput('instCapMin',P.instCapMin!=null?P.instCapMin:15)}</td><td>${pliFmtT((P.instCapMin!=null?P.instCapMin:15)/Math.max(1,P.pessoasFolha||30),3)} t/pessoa/mês · o cronograma parte desta capacidade</td></tr>
-     <tr><td>Capacidade de instalação da equipe padrão — máxima (t/mês)</td><td>${pliInput('instCapMax',P.instCapMax!=null?P.instCapMax:20)}</td><td>${pliFmtT((P.instCapMax!=null?P.instCapMax:20)/Math.max(1,P.pessoasFolha||30),3)} t/pessoa/mês · usada só para cumprir o prazo; equipes de outro tamanho escalam proporcionalmente</td></tr>
-     <tr><td>Número de equipes de instalação (0 = quantas precisar)</td><td>${pliInput('equipesMax',P.equipesMax||0)}</td><td>1 equipe por obra; ao terminar uma obra a equipe vai para a seguinte</td></tr>
-     <tr><td>Estoque máximo de material (t)</td><td>${pliInput('estoqueMax',P.estoqueMax!=null?P.estoqueMax:90)}</td><td>Material fabricado e ainda não instalado, somando todas as obras. Com valor acima de 0 o sistema nivela a produção e a compra (curva S suave), antecipando-as até este limite, sem mexer no faseamento; 0 = compra por fase só no último momento</td></tr>
-     <tr><td>Antecipação máxima da produção/compra (meses)</td><td>${pliInput('antecipaMeses',P.antecipaMeses!=null?P.antecipaMeses:0)}</td><td>0 = compra por fase, só no último momento; a compra só é antecipada/acumulada quando a capacidade da fábrica exige para caber no prazo. Acima de 0, a produção também é nivelada (achatada) até este limite</td></tr>
-     <tr><td>Remobilização entre obras (dias)</td><td>${pliInput('remobDias',P.remobDias!=null?P.remobDias:15)}</td><td>Intervalo entre sair de uma obra e começar a outra</td></tr>
+     <tr><td>Produtividade de cada equipe de instalação (t/mês)</td><td>${pliInput('instCapMin',P.instCapMin!=null?P.instCapMin:15)}</td><td>${pliFmtT((P.instCapMin!=null?P.instCapMin:15)/Math.max(1,P.pessoasFolha||30),3)} t/pessoa/mês · o cronograma parte desta capacidade</td></tr>
      <tr><td>Produtividade – referência (t/pessoa/mês)</td><td>${pliInput('prodB',P.prodB)}</td><td>Observada: ${pliFmtT(R.prodA,3)}</td></tr>
      <tr><td>Custo de instalação — base (R$/kg de mão de obra)</td><td><input type="number" step="0.01" value="${LM.baseInst}" style="width:100px;" onchange="pliEditarPrem('baseInst',this.value)"></td><td>Valor base atual de mão de obra</td></tr>
      <tr><td>Redução meta da instalação (R$/kg)</td><td><input type="number" step="0.01" value="${LM.redInst}" style="width:100px;" onchange="pliEditarPrem('reducaoInst',this.value)"></td><td>Limite de instalação = <b>R$ ${LM.inst.toFixed(2).replace('.',',')}/kg</b>. Alerta quando a obra passa deste valor</td></tr>
@@ -12369,13 +12509,13 @@ function plcCronFaseDados(ob, R, cod){
   return unidades.map(u=>{
     const f = u.f, ls = u.ls.slice().sort((a,b)=>a.venc<b.venc?-1:1);
     if(!ls.length) return { f, ls, etapas:[], vazio:true };
-    const pedido = mn(ls.map(l=>l.venc)), cot = pliAddDias(pedido, -dCot), lista = pliAddDias(cot, -dLista);
+    const pedido = mn(ls.map(l=>l.pedido||l.venc)), cot = pliAddDias(pedido, -dCot), lista = pliAddDias(cot, -dLista);
     const cr = ob.compraReal && ob.compraReal[f.cod];
     const etapas = [
       { k:'Emissão da lista p/ Suprimentos', ini:lista, fim:cot, cor:'#8a8d91' },
       { k:'Cotação / negociação', ini:cot, fim:pedido, cor:'#b8860b' },
-      { k:'Pedido / pagamento'+(ls.length>1?' ('+(new Set(ls.map(l=>l.grupo)).size>1?new Set(ls.map(l=>l.grupo)).size+' parcelas':ls.length+' lotes')+')':''), ini:pedido, fim:mx(ls.map(l=>l.venc)), cor:'#2f7fb8' },
-      { k:'Entrega do fornecedor', ini:mn(ls.map(l=>pliAddDias(l.venc, 0))), fim:mx(ls.map(l=>l.chegada)), cor:'#7a5ea8' },
+      { k:'Pedido / pagamento'+(ls.length>1?' ('+(new Set(ls.map(l=>l.grupo)).size>1?new Set(ls.map(l=>l.grupo)).size+' parcelas':ls.length+' lotes')+')':''), ini:pedido, fim:ls.some(l=>l.pedido)?pedido:mx(ls.map(l=>l.venc)), cor:'#2f7fb8' },
+      { k:'Entrega do fornecedor', ini:mn(ls.map(l=>l.pedido||l.venc)), fim:mx(ls.map(l=>l.chegada)), cor:'#7a5ea8' },
       { k:'Fabricação', ini:mn(ls.map(l=>l.iniFab)), fim:mx(ls.map(l=>l.fimFab)), cor:'#bd0c1d' },
       { k:'Instalação', ini:mn(ls.map(l=>l.iniInst)), fim:mx(ls.map(l=>l.fimInst)), cor:'#232323' }
     ];
@@ -17640,6 +17780,113 @@ function cfTabelaHtml(D, ref, compact){
   if(D.tendT>0) h += `<tr><td style="position:sticky;left:0;background:var(--card,#fff);">% da tendência</td>${D.acRP.map(v=>`<td style="text-align:right;opacity:.75;${v>D.tendT?'color:#c62828;font-weight:600;':''}">${Math.round(v/D.tendT*100)}%</td>`).join('')}<td></td><td></td><td></td></tr>`;
   h += compact ? `</tbody></table><div class="step-note" style="margin-top:4px;font-size:8px;">Valores em R$ mil · normal = realizado · <i>itálico = previsto</i>.</div>` : `</tbody></table></div><div class="step-note" style="margin-top:6px;">Números normais = realizado (lançamentos financeiros) · <i>itálico = previsto</i> (previsões de gasto em aberto, incluindo as geradas pelo Planejamento Integrado). Mão de obra e custo operacional entram pelo Rateio mensal.${D.antes.r||D.antes.p?` Meses anteriores à janela somam ${fmtMoeda(D.antes.r+D.antes.p)} no acumulado.`:''}</div>`;
   return h;
+}
+/* ===== Módulo Recebíveis × Custos (Planejamento Integrado) ===== */
+function rcCfg(){ let c = load('recebConfig'); if(Array.isArray(c)) c = {}; c.obras = c.obras||{}; return c; }
+function rcSet(id, campo, v){ const c = rcCfg(); if(id==='_'){ c[campo] = v; } else { c.obras[id] = c.obras[id]||{}; c.obras[id][campo] = v; } save('recebConfig', c); renderRecebiveis(); }
+function rcNum(v){ const n = parseFloat(String(v).replace(/\./g,'').replace(',','.')); return isNaN(n)?0:n; }
+function rcCalcular(){
+  const C = plcLoad(), cfg = rcCfg(), P = pliLoad() || {};
+  const obras = [];
+  (C.obras||[]).forEach(ob=>{ let R; try{ R = plcCalc(ob); }catch(e){ return; } if(!R || !R.meses || !R.meses.length) return; obras.push({ ob, R, k:Object.assign({ pFab:24.55, pInst:22.65, prazo:30 }, cfg.obras[ob.id]||{}) }); });
+  let ini = null, fim = null;
+  obras.forEach(o=>{ const a = o.R.meses[0], b = o.R.meses[o.R.meses.length-1]; if(!ini||a<ini) ini=a; if(!fim||b>fim) fim=b; });
+  if(!ini) return { vazio:true, cfg, obras };
+  fim = cfSomaMeses(fim, 3);   // folga p/ recebimentos defasados
+  const meses = pliMesesEntre(ini, fim), idx = {}; meses.forEach((m,i)=>idx[m]=i);
+  const z = ()=>meses.map(()=>0);
+  const rec = {}, recF = {}, recI = {}, kgM = {}, kgF = {}; let fabIni = null, fabFim = null;
+  const mat = z(), folhaInst = z(), custoFabKg = z();
+  obras.forEach(o=>{
+    const R = o.R, arr = rec[o.ob.id] = z(), aF = recF[o.ob.id] = z(), aI = recI[o.ob.id] = z(), kk = kgM[o.ob.id] = z(), kf = kgF[o.ob.id] = z(), desl = Math.round((+o.k.prazo||0)/30.4);
+    R.meses.forEach((m,i)=>{
+      const kI = R.instalado[i]||0, kF = R.fabricado[i]||0;
+      const j = idx[cfSomaMeses(m, desl)]; kk[idx[m]] += kI; kf[idx[m]] += kF;
+      if(j!=null){ aF[j] += kF*(+o.k.pFab||0); aI[j] += kI*(+o.k.pInst||0); arr[j] += kF*(+o.k.pFab||0) + kI*(+o.k.pInst||0); }
+      mat[idx[m]] += (R.pagto[i]||0) + (R.comp[i]||0);
+      folhaInst[idx[m]] += R.custoInst[i]||0;
+      custoFabKg[idx[m]] += R.custoFab[i]||0;
+      if((R.fabricado[i]||0)>0){ if(!fabIni||m<fabIni) fabIni=m; if(!fabFim||m>fabFim) fabFim=m; }
+    });
+  });
+  const D = P.custoFabDet || {}, fixo = (+D.clt||0)+(+D.pj||0)+(+D.oper||0) > 0;
+  const folhaFab = z(), oper = z();
+  if(fixo && fabIni){ meses.forEach((m,i)=>{ if(m>=fabIni && m<=fabFim){ folhaFab[i] = (+D.clt||0)+(+D.pj||0); oper[i] = +D.oper||0; } }); }
+  else { meses.forEach((m,i)=>{ folhaFab[i] = custoFabKg[i]; }); }
+  // dissídio: reajuste anual a partir do mês de data-base (aplica na folha; opcionalmente nos preços)
+  // valores-base do ciclo 26/27 (jun/2026–mai/2027); a cada mês da data-base (padrão 6 = junho) soma um reajuste composto
+  const dp = (cfg.dissPct==null ? 5 : +cfg.dissPct||0)/100, dMes = +cfg.dissMes||6, dAno = +cfg.dissAno||2026;
+  const fat = m => { if(!(dp>0)) return 1; const [a2,b2]=m.split('-').map(Number); const c = Math.floor(((a2*12+b2)-(dAno*12+dMes))/12); return c>0 ? Math.pow(1+dp, c) : 1; };
+  const fm = meses.map(fat);
+  for(let i=0;i<meses.length;i++){ folhaInst[i]*=fm[i]; folhaFab[i]*=fm[i]; }
+  if(cfg.dissPreco!==false) obras.forEach(o=>{ for(let i=0;i<meses.length;i++){ const f=fm[i]; rec[o.ob.id][i]*=f; recF[o.ob.id][i]*=f; recI[o.ob.id][i]*=f; } });
+  const totRec = meses.map((m,i)=>obras.reduce((s,o)=>s+rec[o.ob.id][i],0));
+  const inclMat = !!cfg.material;
+  const totCusto = meses.map((m,i)=>folhaInst[i]+folhaFab[i]+oper[i]+(inclMat?mat[i]:0));
+  const saldo = meses.map((m,i)=>totRec[i]-totCusto[i]);
+  const ac = []; let a = 0; saldo.forEach(v=>{ a+=v; ac.push(a); });
+  let minV = 0, minM = null; ac.forEach((v,i)=>{ if(v<minV){ minV=v; minM = meses[i]; } });
+  const semPreco = obras.filter(o=>!(+o.k.pFab>0) && !(+o.k.pInst>0));
+  return { meses, obras, rec, recF, recI, kgM, kgF, mat, folhaInst, folhaFab, oper, totRec, totCusto, saldo, ac, minV, minM, inclMat, fixo, semPreco, cfg };
+}
+function rcGrafico(D){
+  const W=720,H=260,pl=62,pr=12,pt=14,pb=30,n=D.meses.length; if(n<2) return '';
+  const mx = Math.max(...D.ac,1)*1.08, mn = Math.min(...D.ac,0)*1.08, X=i=>pl+i*(W-pl-pr)/(n-1), Y=v=>pt+(H-pt-pb)*(1-(v-mn)/(mx-mn));
+  let g=''; for(let t=0;t<=4;t++){ const v=mn+(mx-mn)*t/4, y=Y(v); g+=`<line x1="${pl}" x2="${W-pr}" y1="${y}" y2="${y}" stroke="currentColor" opacity=".12"/><text x="${pl-6}" y="${y+4}" text-anchor="end" font-size="10" fill="currentColor" opacity=".7">${(v/1e6).toFixed(1)}M</text>`; }
+  D.meses.forEach((m,i)=>{ if(i%Math.ceil(n/9)===0) g+=`<text x="${X(i)}" y="${H-10}" text-anchor="middle" font-size="10" fill="currentColor" opacity=".7">${mesLabelCurto(m)}</text>`; });
+  g+=`<line x1="${pl}" x2="${W-pr}" y1="${Y(0)}" y2="${Y(0)}" stroke="currentColor" opacity=".55"/>`;
+  const bw = Math.max(2,(W-pl-pr)/n*.6);
+  D.saldo.forEach((v,i)=>{ const y0=Y(0), y1=Y(v); g+=`<rect x="${X(i)-bw/2}" y="${Math.min(y0,y1)}" width="${bw}" height="${Math.abs(y1-y0)}" fill="${v>=0?'#2e7d32':'#c62828'}" opacity=".35"/>`; });
+  g+=`<polyline points="${D.ac.map((v,i)=>X(i)+','+Y(v)).join(' ')}" fill="none" stroke="currentColor" stroke-width="2.4"/>`;
+  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;max-width:980px;height:auto;display:block;margin:0 auto;color:var(--text,#222);" role="img" aria-label="Saldo acumulado">${g}</svg>`;
+}
+function renderRecebiveis(){
+  const sem = document.getElementById('rcSemAcesso'), cont = document.getElementById('rcConteudo');
+  if(!temAcessoFinanceiro()){ sem.style.display='block'; cont.style.display='none'; return; }
+  sem.style.display='none'; cont.style.display='block';
+  const D = rcCalcular(), R$ = v=>fmtMoeda(v);
+  if(D.vazio){ cont.innerHTML = '<div class="empty-state"><div class="big">📭</div>Nenhuma obra no Planejamento Integrado. Importe o faseamento e volte aqui.</div>'; return; }
+  const tot = a=>a.reduce((x,y)=>x+y,0), neg = 'color:#c62828;', pos = 'color:#2e7d32;';
+  const sf = D.ac[D.ac.length-1], rT = tot(D.totRec), cT = tot(D.totCusto);
+  const kpi = (l,v,st)=>`<div class="kpi"><div class="num" style="${st||''}">${v}</div><div class="lbl">${l}</div></div>`;
+  const firstPos = (()=>{ let i = D.ac.findIndex((v,i)=>v>=0 && D.ac.slice(i).every(x=>x>=0)); return i>=0 ? mesLabelCurto(D.meses[i]) : '—'; })();
+  const cfgObras = D.obras.map(o=>`<tr><td><b>${esc(o.ob.nome)}</b></td><td class="n">${pliFmtT(tot(D.kgM[o.ob.id])/1000,1)} t</td>
+    <td class="n">${pliFmtT(tot(D.kgF[o.ob.id])/1000,1)} t</td>
+    <td><input type="text" inputmode="decimal" style="width:80px;" value="${String(o.k.pFab).replace('.',',')}" onchange="rcSet('${o.ob.id}','pFab',rcNum(this.value))"></td>
+    <td><input type="text" inputmode="decimal" style="width:80px;" value="${String(o.k.pInst).replace('.',',')}" onchange="rcSet('${o.ob.id}','pInst',rcNum(this.value))"></td>
+    <td><input type="number" style="width:70px;" value="${o.k.prazo}" onchange="rcSet('${o.ob.id}','prazo',parseInt(this.value,10)||0)"></td>
+    <td class="n">${R$(tot(D.rec[o.ob.id]))}</td></tr>`).join('');
+  const lin = (nome, arr, st, b)=>`<tr${b?' style="font-weight:700;"':''}><td style="position:sticky;left:0;background:var(--card,#fff);">${nome}</td>${arr.map(v=>`<td class="n" style="${st&&v<0?neg:''}">${v?Math.round(v).toLocaleString('pt-BR'):'–'}</td>`).join('')}<td class="n"><b>${Math.round(tot(arr)).toLocaleString('pt-BR')}</b></td></tr>`;
+  const acRow = `<tr style="font-weight:700;"><td style="position:sticky;left:0;background:var(--card,#fff);">Saldo acumulado</td>${D.ac.map(v=>`<td class="n" style="${v<0?neg:pos}">${Math.round(v).toLocaleString('pt-BR')}</td>`).join('')}<td></td></tr>`;
+  cont.innerHTML = `
+   <div class="kpis" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;margin-bottom:12px;">
+     ${kpi('Recebíveis totais', R$(rT))}${kpi('Custos (folha + operação'+(D.inclMat?' + material':'')+')', R$(cT))}
+     ${kpi('Resultado final', R$(sf), sf<0?neg:pos)}
+     ${kpi('Pior saldo acumulado', D.minM?R$(D.minV)+' · '+mesLabelCurto(D.minM):'nunca negativo', D.minM?neg:pos)}
+     ${kpi('Positivo de forma definitiva a partir de', firstPos)}
+   </div>
+   ${D.semPreco.length?`<div class="pli-note" style="background:#fff3cd;color:#664d03;padding:8px 10px;border-radius:6px;margin-bottom:10px;">⚠ Informe os preços de fabricação e instalação (R$/kg) de: ${D.semPreco.map(o=>esc(o.ob.nome)).join(', ')} — sem ele o recebível dessas obras é zero.</div>`:''}
+   <div class="pli-card"><h3>Premissas de recebimento</h3>
+     <div class="pli-scroll"><table class="pli-t"><thead><tr><th>Obra</th><th class="n">Instalado</th><th class="n">Fabricado</th><th>Fabricação (R$/kg)</th><th>Instalação (R$/kg)</th><th>Prazo de recebimento (dias)</th><th class="n">A receber</th></tr></thead><tbody>${cfgObras}</tbody></table></div>
+     <label style="display:flex;gap:6px;align-items:center;margin-top:8px;text-transform:none;letter-spacing:0;"><input type="checkbox" style="width:auto;" ${D.inclMat?'checked':''} onchange="rcSet('_','material',this.checked)"> Subtrair também o material (alumínio e componentes) do plano</label>
+     <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:end;margin-top:10px;">
+       <label>Dissídio médio anual (%) <input type="text" inputmode="decimal" style="width:70px;" value="${String(D.cfg.dissPct==null?5:D.cfg.dissPct).replace('.',',')}" onchange="rcSet('_','dissPct',rcNum(this.value))"></label>
+       <label>Mês da data-base <select onchange="rcSet('_','dissMes',+this.value)">${['jan','fev','mar','abr','mai','jun','jul','ago','set','out','nov','dez'].map((n,i)=>`<option value="${i+1}"${(+D.cfg.dissMes||6)===i+1?' selected':''}>${n}</option>`).join('')}</select></label>
+       <label>Valores-base do ciclo iniciado em <input type="number" style="width:80px;" value="${+D.cfg.dissAno||2026}" onchange="rcSet('_','dissAno',parseInt(this.value,10)||2026)"></label>
+       <label style="display:flex;gap:6px;align-items:center;text-transform:none;letter-spacing:0;"><input type="checkbox" style="width:auto;" ${D.cfg.dissPreco!==false?'checked':''} onchange="rcSet('_','dissPreco',this.checked)"> Reajustar também os preços de venda</label>
+     </div>
+     <div class="step-note" style="margin-top:4px;">Valores de 26/27 (fabricação R$ 24,55 e instalação R$ 22,65 por kg) são reajustados em 27/28 e 28/29 (e seguintes) pelo dissídio médio, sempre no mês da data-base (padrão: junho). Incide sobre a folha de instalação e de fábrica, de forma composta.</div>
+     <div class="step-note" style="margin-top:6px;">Custos: folha de instalação do plano, folha e operação da fábrica (${D.fixo?'valores fixos mensais das Premissas, enquanto a fábrica produz':'proporcional ao kg fabricado'}).</div></div>
+   <div class="pli-card"><h3>Saldo acumulado (linha) e resultado do mês (barras)</h3>${rcGrafico(D)}</div>
+   <div class="pli-card"><h3>Fluxo mensal (R$)</h3><div class="pli-scroll"><table class="pli-t pli-c"><thead><tr><th style="position:sticky;left:0;background:var(--card,#fff);">Linha</th>${D.meses.map(m=>`<th class="n">${mesLabelCurto(m)}</th>`).join('')}<th class="n">Total</th></tr></thead><tbody>
+     ${D.obras.map(o=>lin('(+) '+esc(o.ob.nome)+' · fabricação', D.recF[o.ob.id])+lin('(+) '+esc(o.ob.nome)+' · instalação', D.recI[o.ob.id])).join('')}
+     ${lin('Total recebíveis', D.totRec, 0, 1)}
+     ${lin('(−) Folha instalação', D.folhaInst.map(v=>-v))}
+     ${lin('(−) Folha fábrica', D.folhaFab.map(v=>-v))}
+     ${lin('(−) Operação fábrica', D.oper.map(v=>-v))}
+     ${D.inclMat?lin('(−) Material', D.mat.map(v=>-v)):''}
+     ${lin('Resultado do mês', D.saldo, 1, 1)}${acRow}
+   </tbody></table></div></div>`;
 }
 function renderCronogramaFinanceiro(){
   const sem = document.getElementById('cfSemAcesso'), cont = document.getElementById('cfConteudo');
