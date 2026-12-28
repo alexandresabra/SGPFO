@@ -8037,7 +8037,7 @@ function fmtDataLonga(iso){
 }
 
 /* ---- RDO: dados digitados do dia (clima, efetivo, segurança...) ---- */
-const RDO_FUNCOES = ['Almoxarife','Auxiliar Almoxarife','Servente','Serralheiro I','Serralheiro II','Serralheiro III','Encarregado'];
+const RDO_FUNCOES = ['Almoxarife','Auxiliar Almoxarife','Encarregado','Serralheiros/Serventes'];
 function rdoKey(){ const d = document.getElementById('rdoDataSelecionada'); return currentObraId+'|'+((d&&d.value)||todayISO()); }
 function rdoLoadAll(){ let a = load('rdoCampos'); if(Array.isArray(a)) a = {}; return a; }
 function rdoGet(){ return rdoLoadAll()[rdoKey()] || {}; }
@@ -8119,7 +8119,7 @@ function gerarRDO(){
   const sec = (n,t) => `<h2 class="sgq-h"><span class="ring"></span>${n}. ${t}</h2>`;
   const linhas = (arr, min, cols) => { const out = arr.slice(); while(out.length<min) out.push(null); return out.map(r=>`<tr>${cols.map(f=>`<td>${r?f(r):'&nbsp;'}</td>`).join('')}</tr>`).join(''); };
   const chk = k => ['Sol','Nublado','Chuva','Vento'].map(x=>`( ${(CL[k]||[]).includes(x)?'X':' &nbsp;'} ) ${x}`).join('<br>');
-  const funcs = ['Almoxarife','Auxiliar Almoxarife','Servente','Serralheiro I','Serralheiro II','Serralheiro III','Encarregado','TOTAL'];
+  const funcs = ['Almoxarife','Auxiliar Almoxarife','Encarregado','Serralheiros/Serventes','TOTAL'];
   const servicos = G.servicos||[], materiais = G.materiais||[], ocor = rdoOcorLista();
   const ass = ['Encarregado da Obra','Responsável Técnico','Representante do Cliente'];
   const p1 = `<div class="rdo-pg">${cab(1)}
@@ -8134,8 +8134,8 @@ function gerarRDO(){
       <tr><th>Impacto:</th><td colspan="5">${esc(CL.impacto||'')}&nbsp;</td></tr></tbody></table>
     ${sec(3,'Efetivo de Pessoal')}
     <table class="sgq-t2 red"><thead><tr><th>Função</th><th>Previsto</th><th>Presente</th><th>H. Extras</th><th>Afastados</th><th>Observação</th></tr></thead>
-      <tbody>${funcs.slice(0,7).map((f,i)=>{ const r = EF[i]||{}; return `<tr><th>${f}</th><td>${esc(r.prev??'')}</td><td>${esc(r.pres??'')}</td><td>${esc(r.hx??'')}</td><td>${esc(r.afast??'')}</td><td>${esc(r.obs||'')}</td></tr>`; }).join('')}
-      <tr><th>TOTAL</th>${['prev','pres','hx','afast'].map(c=>{ const t = [0,1,2,3,4,5,6].reduce((a,i)=>a+(parseFloat((EF[i]||{})[c])||0),0); return `<td>${t||''}</td>`; }).join('')}<td></td></tr></tbody></table>
+      <tbody>${funcs.slice(0,4).map((f,i)=>{ const r = EF[i]||{}; return `<tr><th>${f}</th><td>${esc(r.prev??'')}</td><td>${esc(r.pres??'')}</td><td>${esc(r.hx??'')}</td><td>${esc(r.afast??'')}</td><td>${esc(r.obs||'')}</td></tr>`; }).join('')}
+      <tr><th>TOTAL</th>${['prev','pres','hx','afast'].map(c=>{ const t = [0,1,2,3].reduce((a,i)=>a+(parseFloat((EF[i]||{})[c])||0),0); return `<td>${t||''}</td>`; }).join('')}<td></td></tr></tbody></table>
     ${rod}</div>`;
   const p2 = `<div class="rdo-pg">${cab(2)}
     ${sec(4,'Serviços Executados no dia')}
