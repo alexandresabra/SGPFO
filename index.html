@@ -21985,6 +21985,14 @@ function atcProxNumero(){ return atcLista().reduce((m,c)=>Math.max(m, c.numero||
 function atcHist(c, ev){ (c.hist = c.hist||[]).push({ em:new Date().toISOString(), por:scUsuario(), ev }); }
 function atcSalvarChamado(c){ const l = atcLista(), i = l.findIndex(x=>x.id===c.id); if(i>=0) l[i] = c; else l.push(c); save('chamadosAT', l); }
 function atcPodeGerir(){ return souGerente() || souCoordenador(); }
+// Configurações dos chamados (listas e prazos): Gerente, Coordenador e Analistas de Obra/Instalação.
+function souAnalistaObra(){
+  if(contaSemCadastroVinculado) return false;
+  const sel = getCurrentUserSelection(); if(!sel) return false;
+  const cargo = normalizarTextoPapel((sel.registro && (sel.registro.cargo||sel.registro.papel)) || '');
+  return cargo.indexOf('analista') >= 0 && (cargo.indexOf('obra') >= 0 || cargo.indexOf('instala') >= 0);
+}
+function atcPodeConfig(){ return atcPodeGerir() || souAnalistaObra(); }
 function atcFmtDH(iso){ try{ const d = new Date(iso); return d.toLocaleDateString('pt-BR')+' '+d.toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'}); }catch(e){ return ''; } }
 function atcPill(s){ return `<span class="atc-badge" style="background:${ATC_COR[s]||'#777'}">${esc(s)}</span>`; }
 function atcPrioHtml(p){ return p==='Urgente' ? '<b style="color:#c62828">Urgente</b>' : (p==='Baixa' ? '<span class="step-note">Baixa</span>' : 'Normal'); }
@@ -22142,10 +22150,10 @@ function atcHtmlAgenda(){
 
 /* ---------------- configurações ---------------- */
 function atcHtmlConfig(){
-  const c = atcCfg(), ger = atcPodeGerir();
+  const c = atcCfg(), ger = atcPodeConfig();
   const ta = (k, rot)=>`<div class="field"><label>${rot} (um por linha)</label><textarea id="atcCfg_${k}" rows="7" ${ger?'':'disabled'}>${esc(c[k].join('\n'))}</textarea></div>`;
   return `<div class="panel"><div class="panel-head">Listas e prazos</div><div class="panel-body">
-    ${ger ? '' : '<div class="step-note">Somente o Gerente e o Coordenador editam as configurações.</div>'}
+    ${ger ? '' : '<div class="step-note">Somente Gerente, Coordenador e Analistas de Obra editam as configurações.</div>'}
     <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(240px,1fr));">${ta('origem','Origem do chamado')}${ta('tipo','Tipo de esquadria')}${ta('problema','Problema relatado')}${ta('causa','Causa raiz')}</div>
     <h4 style="margin:12px 0 6px;">Prazo de atendimento (SLA) — dias após a abertura</h4>
     <div class="form-grid" style="grid-template-columns:repeat(3,minmax(120px,1fr));max-width:480px;">${['Urgente','Normal','Baixa'].map(p=>`<div class="field"><label>${p}</label><input type="number" min="0" id="atcSla_${p}" value="${c.sla[p]}" ${ger?'':'disabled'}></div>`).join('')}</div>
@@ -22155,7 +22163,7 @@ function atcHtmlConfig(){
       <button class="btn small secondary" onclick="atcImportarLegado()">Importar chamados do módulo antigo deste navegador (${atcLegadoQtd()})</button></div></div></div>`;
 }
 function atcCfgGravar(){
-  if(!atcPodeGerir()){ toast('Somente Gerente ou Coordenador.'); return; }
+  if(!atcPodeConfig()){ toast('Sem permissão para alterar as configurações.'); return; }
   const c = atcCfg();
   ['origem','tipo','problema','causa'].forEach(k=>{
     const v = document.getElementById('atcCfg_'+k).value.split('\n').map(x=>x.trim()).filter(Boolean);
